@@ -11,6 +11,10 @@ import android.graphics.PixelFormat
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
+import android.view.WindowInsets
+import android.os.Build
+import android.os.SystemClock
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -24,6 +28,7 @@ class PixelShadeAccessibilityService : AccessibilityService() {
 
         fun isConnected(): Boolean = instance != null
         fun hasWorkingTrigger(): Boolean = instance?.triggerAttached == true
+        fun openFromAlternateTrigger(): Boolean = instance?.openOverlay() == true
 
         fun requestCollapse() {
             instance?.performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
@@ -43,10 +48,13 @@ class PixelShadeAccessibilityService : AccessibilityService() {
 
     private lateinit var wm: WindowManager
     private var topTrigger: View? = null
+    private var panelHost: PixelShadeOverlayHost? = null
+    private var lastStockReplacement = 0L
     @Volatile private var triggerAttached = false
     private var receiverRegistered = false
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (!PixelShadeRuntime.canPresent(this@PixelShadeAccessibilityService)) panelHost?.hide()
             requestTriggerRefresh()
         }
     }
@@ -55,6 +63,8 @@ class PixelShadeAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        panelHost?.hide()
+        panelHost = PixelShadeOverlayHost(this)
         if (!receiverRegistered) {
             ContextCompat.registerReceiver(this, screenReceiver, IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
@@ -71,11 +81,19 @@ class PixelShadeAccessibilityService : AccessibilityService() {
         topTrigger?.let { runCatching { wm.removeView(it) } }
         topTrigger = null
         triggerAttached = false
-        if (!PixelShadeRuntime.canPresent(this)) return
+        if (!PixelShadeRuntime.canPresent(this)) { panelHost?.hide(); return }
 
         val density = resources.displayMetrics.density
         val screenW = resources.displayMetrics.widthPixels
-        val touchHeight = (PixelShadeConfig.triggerHeightDp(this) * density).roundToInt().coerceAtLeast(1)
+        val configuredHeight = (PixelShadeConfig.triggerHeightDp(this) * density).roundToInt().coerceAtLeast(1)
+        val nativeHeight = if (Build.VERSION.SDK_INT >= 30) {
+            wm.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+        } else {
+            val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+            if (id != 0) resources.getDimensionPixelSize(id) else (24f * density).roundToInt()
+        }
+        // When intercepting an OEM shade, its genuine status-bar touch band must be covered.
+        val touchHeight = if (PixelShadeConfig.suppressStockShade(this)) maxOf(configuredHeight, nativeHeight) else configuredHeight
         val visibleHeight = if (PixelShadeConfig.hideHandleIcon(this)) 0 else
             (PixelShadeConfig.triggerVisibleDp(this) * density).roundToInt().coerceIn(0, touchHeight)
         val width = (screenW * PixelShadeConfig.topWidthPercent(this).coerceIn(10f, 100f) / 100f).roundToInt()
@@ -140,26 +158,46 @@ class PixelShadeAccessibilityService : AccessibilityService() {
         private var y0 = 0f
         private var brightness0 = 128
         private var mode = 0
+        private var tracker: VelocityTracker? = null
+        private var draggingPanel = false
 
         override fun onTouch(v: View, event: MotionEvent): Boolean {
-            if (!PixelShadeRuntime.canPresent(this@PixelShadeAccessibilityService)) return false
+            if (!PixelShadeRuntime.canPresent(this@PixelShadeAccessibilityService)) {
+                panelHost?.hide()
+                tracker?.recycle(); tracker = null
+                return false
+            }
             val density = resources.displayMetrics.density
             val deadZone = PixelShadeConfig.deadZoneDp(this@PixelShadeAccessibilityService) * density
             val pullDistance = PixelShadeConfig.pullDistanceDp(this@PixelShadeAccessibilityService) * density
+            val verticalSlop = minOf(deadZone, android.view.ViewConfiguration.get(v.context).scaledTouchSlop.toFloat())
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     x0 = event.rawX
                     y0 = event.rawY
                     mode = 0
+                    draggingPanel = false
+                    tracker?.recycle()
+                    tracker = VelocityTracker.obtain().apply { addMovement(event) }
                     brightness0 = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    tracker?.addMovement(event)
                     val dx = event.rawX - x0
                     val dy = event.rawY - y0
                     if (mode == 0) {
                         if (PixelShadeConfig.brightnessEnabled(this@PixelShadeAccessibilityService) && abs(dx) >= deadZone && abs(dx) > abs(dy) * 1.2f) mode = 2
-                        else if (dy >= deadZone && abs(dy) > abs(dx) * 1.2f) mode = 1
+                        else if (dy >= verticalSlop && abs(dy) > abs(dx) * 1.2f) {
+                            mode = 1
+                            draggingPanel = panelHost?.showForDrag() == true
+                            if (draggingPanel && PixelShadeConfig.suppressStockShade(this@PixelShadeAccessibilityService)) {
+                                requestCollapse()
+                                StatusBarSuppression.collapsePanels(this@PixelShadeAccessibilityService) {}
+                            }
+                            if (!draggingPanel) releaseSuppressionOnFailure()
+                        }
                     }
+                    if (mode == 1 && draggingPanel) panelHost?.dragPull(dy.coerceAtLeast(0f))
                     if (mode == 2 && Settings.System.canWrite(this@PixelShadeAccessibilityService)) {
                         val direction = if (PixelShadeConfig.brightnessReverse(this@PixelShadeAccessibilityService)) -1f else 1f
                         val delta = dx / resources.displayMetrics.widthPixels * 255f * PixelShadeConfig.brightnessSensitivity(this@PixelShadeAccessibilityService) * direction
@@ -167,36 +205,63 @@ class PixelShadeAccessibilityService : AccessibilityService() {
                     }
                 }
                 MotionEvent.ACTION_UP -> {
+                    tracker?.addMovement(event)
+                    tracker?.computeCurrentVelocity(1000)
+                    val velocity = tracker?.yVelocity ?: 0f
                     val dy = event.rawY - y0
-                    if (mode == 1 && dy >= pullDistance && dy > abs(event.rawX - x0) * 1.2f) {
-                        if (PixelShadeConfig.vibrateOnTouch(this@PixelShadeAccessibilityService)) {
-                            v.performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM)
+                    val valid = mode == 1 && dy > 0f && dy > abs(event.rawX - x0) * 1.2f
+                    if (draggingPanel) {
+                        if (panelHost?.settlePull(dy.coerceAtLeast(0f), velocity, !valid) != true && PixelShadeRuntime.canPresent(this@PixelShadeAccessibilityService)) {
+                            releaseSuppressionOnFailure()
+                            if (valid && dy >= pullDistance) openShade()
                         }
+                    } else if (valid && dy >= pullDistance) {
                         openShade()
                     }
-                    mode = 0
+                    if (valid && dy >= pullDistance && PixelShadeConfig.vibrateOnTouch(this@PixelShadeAccessibilityService)) {
+                        v.performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM)
+                    }
+                    tracker?.recycle(); tracker = null
+                    draggingPanel = false; mode = 0
                 }
-                MotionEvent.ACTION_CANCEL -> mode = 0
+                MotionEvent.ACTION_CANCEL -> {
+                    if (draggingPanel) panelHost?.settlePull(0f, 0f, true)
+                    tracker?.recycle(); tracker = null
+                    draggingPanel = false; mode = 0
+                }
             }
             return true
         }
     }
 
-    private fun openShade() {
-        if (!PixelShadeRuntime.canPresent(this)) return
-        val launchShade: () -> Unit = {
-            if (PixelShadeRuntime.canPresent(this)) startActivity(Intent(this, PixelShadePanelV2Activity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION))
-        }
+    private fun releaseSuppressionOnFailure() {
+        // Don't leave Android's notification shade disabled if an overlay window failed to open.
+        PixelShadeConfig.prefs(this).edit().putBoolean(PixelShadeConfig.KEY_SUPPRESS_STOCK_SHADE, false).apply()
+        StatusBarSuppression.sync(this)
+    }
+
+    private fun openOverlay(): Boolean {
+        if (!PixelShadeRuntime.canPresent(this)) return false
+        val host = panelHost ?: return false
+        if (host.isShowing) return true
         if (PixelShadeConfig.suppressStockShade(this)) {
             requestCollapse()
-            StatusBarSuppression.collapsePanels(this, launchShade)
-        } else {
-            launchShade()
+            StatusBarSuppression.collapsePanels(this) {}
         }
+        if (host.open()) return true
+        releaseSuppressionOnFailure()
+        return false
+    }
+
+    private fun openShade() {
+        if (openOverlay() || !PixelShadeRuntime.canPresent(this)) return
+        startActivity(Intent(this, PixelShadePanelV2Activity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION))
     }
 
     override fun onDestroy() {
+        panelHost?.hide()
+        panelHost = null
         topTrigger?.let { runCatching { wm.removeView(it) } }
         topTrigger = null
         triggerAttached = false
@@ -210,12 +275,30 @@ class PixelShadeAccessibilityService : AccessibilityService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        panelHost?.hide()
         requestTriggerRefresh()
     }
 
-    // A SystemUI window event may be permissions, power, volume or another dialog.
-    // Never globally collapse it. Only explicit shade gestures invoke collapse.
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    // OEM launcher gestures can open the native shade without going through our strip.
+    // Only recognized, explicit shade-pane events qualify; never dismiss arbitrary dialogs.
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        event ?: return
+        if (!PixelShadeRuntime.canPresent(this) || !PixelShadeConfig.suppressStockShade(this) ||
+            !hasWorkingTrigger() || panelHost?.isShowing == true ||
+            event.packageName?.toString() != "com.android.systemui") return
+        val relevant = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                (event.contentChangeTypes and (AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_TITLE or
+                    AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_APPEARED)) != 0)
+        if (!relevant) return
+        val labels = (event.text.map { it.toString() } + listOfNotNull(event.contentDescription?.toString()))
+            .map { it.trim().trimEnd('.').lowercase(java.util.Locale.ROOT) }
+        if (labels.none { it in setOf("notification shade", "quick settings", "notification panel", "quick settings panel") }) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastStockReplacement < 650L) return
+        lastStockReplacement = now
+        openOverlay()
+    }
 
     override fun onInterrupt() = Unit
 }

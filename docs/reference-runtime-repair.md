@@ -37,3 +37,20 @@ window the way the reference's accessibility-hosted Compose overlay does. A futu
 migration requires lifecycle/saved-state owners, interaction and insets validation,
 OnePlus compatibility and a reliable recovery path. This is not a claim of full parity.
 Choice-only/data-only remote inputs are not supported; their actions stay disabled.
+
+## Follow-up: native-style motion and primary interception
+
+Cody clarified that the main failures were stock-shade interception and the clunky animation,
+not notification options. The follow-up keeps the existing V2 composable/settings and adds an
+accessibility-owned Compose window. A top-edge drag updates revealed screen pixels before
+finger-up, and a common continuous state spans closed / notifications / expanded QS. The
+header and dismiss handle drag this state continuously; release velocity and distance choose
+an anchor with eased settling. Alternate edges can use the overlay, while the Activity
+remains a fallback and preview. The status bar's measured touch height is used for the
+interception strip. Native pane-event fallback is constrained to recognized shade labels;
+no indiscriminate collapse of SystemUI dialogs. Persistent stock blocking requires a working
+accessibility strip or a registered side/bottom bypass rather than a top-only app overlay.
+If overlay launch fails the suppression request is cleared and Android's shade restored.
+No screenshots or source files from the reference are embedded.
+Physical OnePlus verification remains essential; test actual stock shade and gesture traces
+with suppression off first, including lock/unlock, back navigation and failure recovery.

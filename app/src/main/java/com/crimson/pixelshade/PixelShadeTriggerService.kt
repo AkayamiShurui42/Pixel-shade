@@ -19,10 +19,13 @@ class PixelShadeTriggerService : Service() {
     companion object {
         @Volatile private var instance: PixelShadeTriggerService? = null
         fun hasWorkingTrigger(): Boolean = instance?.triggerAttached == true
+        fun hasWorkingBypassTrigger(): Boolean = instance?.bypassAttached == true
         fun requestTriggerRefresh() { instance?.rebuildTriggers() }
     }
 
     @Volatile private var triggerAttached = false
+    @Volatile private var bypassAttached = false
+    private val bypassViews = mutableSetOf<View>()
     private var receiverRegistered = false
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -69,7 +72,9 @@ class PixelShadeTriggerService : Service() {
     private fun rebuildTriggers() {
         triggers.forEach { runCatching { wm.removeView(it) } }
         triggers.clear()
+        bypassViews.clear()
         triggerAttached = false
+        bypassAttached = false
         if (!PixelShadeRuntime.canPresent(this)) return
         if (!Settings.canDrawOverlays(this)) return
 
@@ -164,13 +169,17 @@ class PixelShadeTriggerService : Service() {
         runCatching {
             wm.addView(view, lp)
             triggers += view
+            bypassViews += view
+            bypassAttached = bypassViews.any { it.isAttachedToWindow }
             triggerAttached = triggers.any { it.isAttachedToWindow }
             view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) {
+                    bypassAttached = bypassViews.any { it.isAttachedToWindow }
                     triggerAttached = triggers.any { it.isAttachedToWindow }
                     StatusBarSuppression.sync(this@PixelShadeTriggerService)
                 }
                 override fun onViewDetachedFromWindow(v: View) {
+                    bypassAttached = bypassViews.any { it !== v && it.isAttachedToWindow }
                     triggerAttached = triggers.any { it !== v && it.isAttachedToWindow }
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                         StatusBarSuppression.sync(this@PixelShadeTriggerService)
@@ -207,13 +216,17 @@ class PixelShadeTriggerService : Service() {
         runCatching {
             wm.addView(view, lp)
             triggers += view
+            bypassViews += view
+            bypassAttached = bypassViews.any { it.isAttachedToWindow }
             triggerAttached = triggers.any { it.isAttachedToWindow }
             view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) {
+                    bypassAttached = bypassViews.any { it.isAttachedToWindow }
                     triggerAttached = triggers.any { it.isAttachedToWindow }
                     StatusBarSuppression.sync(this@PixelShadeTriggerService)
                 }
                 override fun onViewDetachedFromWindow(v: View) {
+                    bypassAttached = bypassViews.any { it !== v && it.isAttachedToWindow }
                     triggerAttached = triggers.any { it !== v && it.isAttachedToWindow }
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                         StatusBarSuppression.sync(this@PixelShadeTriggerService)
@@ -318,6 +331,7 @@ class PixelShadeTriggerService : Service() {
 
     private fun openShade() {
         if (!PixelShadeRuntime.canPresent(this)) return
+        if (PixelShadeAccessibilityService.openFromAlternateTrigger()) return
         val launchShade: () -> Unit = {
             if (PixelShadeRuntime.canPresent(this)) startActivity(Intent(this, PixelShadePanelV2Activity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION))
@@ -339,7 +353,9 @@ class PixelShadeTriggerService : Service() {
     override fun onDestroy() {
         triggers.forEach { runCatching { wm.removeView(it) } }
         triggers.clear()
+        bypassViews.clear()
         triggerAttached = false
+        bypassAttached = false
         if (instance === this) instance = null
         if (receiverRegistered) runCatching { unregisterReceiver(screenReceiver) }
         receiverRegistered = false

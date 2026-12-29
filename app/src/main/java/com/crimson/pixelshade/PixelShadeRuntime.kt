@@ -97,7 +97,7 @@ object StatusBarSuppression {
         val app = context.applicationContext
         return PixelShadeRuntime.canPresent(app) &&
             (PixelShadeAccessibilityService.hasWorkingTrigger() ||
-                (Settings.canDrawOverlays(app) && PixelShadeTriggerService.hasWorkingTrigger()))
+                (Settings.canDrawOverlays(app) && PixelShadeTriggerService.hasWorkingBypassTrigger()))
     }
 
     fun canSafelyBlock(context: Context): Boolean {

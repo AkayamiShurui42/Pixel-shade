@@ -42,6 +42,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -52,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -105,11 +108,7 @@ class PixelShadePanelV2Activity : ComponentActivity() {
             }
         }
         setContent {
-            val dark = androidx.compose.foundation.isSystemInDarkTheme()
-            val scheme = if (Build.VERSION.SDK_INT >= 31) {
-                if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
-            } else if (dark) darkColorScheme() else lightColorScheme()
-            MaterialTheme(colorScheme = scheme) {
+            PixelShadeRuntimeTheme {
                 Pixel17RuntimeShade(
                     startState = if (intent.getBooleanExtra(EXTRA_START_EXPANDED, false)) {
                         ShadeState.QUICK_SETTINGS
@@ -163,9 +162,20 @@ internal data class RuntimeTile(
 )
 
 @Composable
-private fun Pixel17RuntimeShade(
+internal fun PixelShadeRuntimeTheme(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val scheme = if (Build.VERSION.SDK_INT >= 31) {
+        if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    } else if (dark) darkColorScheme() else lightColorScheme()
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+@Composable
+internal fun Pixel17RuntimeShade(
     startState: ShadeState,
-    onFinish: () -> Unit
+    onFinish: () -> Unit,
+    externalMotion: ShadeMotionController? = null
 ) {
     val context = LocalContext.current
     val palette = rememberPixelShadePalette(context, MaterialTheme.colorScheme)
@@ -175,8 +185,6 @@ private fun Pixel17RuntimeShade(
     val customTiles = remember { PixelShadeTileStore.load(context) }
     val notifications = PixelShadeNotificationStore.items
     val systemStatus = rememberRuntimeSystemStatus(context)
-    val openDurationMs = remember { PixelShadeConfig.openDurationMs(context).coerceIn(80, 1_000) }
-    val closeDurationMs = remember { PixelShadeConfig.closeDurationMs(context).coerceIn(80, 1_000) }
     val showHeader = PixelShadeConfig.showPanelHeader(context)
     val showSystemIcons = PixelShadeConfig.showSystemIcons(context)
     val showFooter = PixelShadeConfig.showPanelFooter(context)
@@ -199,46 +207,30 @@ private fun Pixel17RuntimeShade(
     var torchOn by remember { mutableStateOf(SystemActionController.torchEnabled()) }
     var dndOn by remember { mutableStateOf(SystemActionController.dndEnabled(context)) }
     var rotationOn by remember { mutableStateOf(SystemActionController.rotationEnabled(context)) }
-    var closing by remember { mutableStateOf(false) }
-    var shadeState by remember { mutableStateOf(startState) }
-    val qsExpansion by animateFloatAsState(
-        targetValue = shadeState.quickSettingsExpansion(),
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-    )
-    val dragThresholdPx = with(LocalDensity.current) { 42.dp.toPx() }
-    var shadeDragDistance by remember { mutableFloatStateOf(0f) }
+    val latestFinish by rememberUpdatedState(onFinish)
+    val motion = remember(externalMotion) {
+        externalMotion ?: ShadeMotionController(context) { latestFinish() }
+    }
+    DisposableEffect(motion) {
+        onDispose { if (externalMotion == null) motion.dispose() }
+    }
+    val qsExpansion = motion.expansion
+    val shadeState = if (qsExpansion >= .55f) ShadeState.QUICK_SETTINGS else ShadeState.NOTIFICATIONS
+    val stagePx = with(LocalDensity.current) { 300.dp.toPx() }
 
-    val progress = remember { androidx.compose.animation.core.Animatable(0f) }
-    val scope = rememberCoroutineScope()
+    fun closeShade() = motion.animateTo(0)
+    fun collapseQuickSettings() = motion.animateTo(1)
 
-    fun closeShade() {
-        if (closing) return
-        closing = true
-        shadeState = ShadeState.CLOSED
-        Log.i("PixelShade.Panel", "shade state=closed")
-        scope.launch {
-            progress.animateTo(0f, tween(durationMillis = closeDurationMs, easing = FastOutSlowInEasing))
-            onFinish()
+    val cameraPermission = if (externalMotion == null) {
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                torchOn = SystemActionController.toggleFlashlight(context)
+                if (PixelShadeConfig.autoCloseTile(context)) closeShade()
+            }
         }
-    }
+    } else null
 
-    fun collapseQuickSettings() {
-        if (shadeState == ShadeState.QUICK_SETTINGS) {
-            shadeState = ShadeState.NOTIFICATIONS
-            Log.i("PixelShade.Panel", "shade state=notifications")
-        }
-    }
-
-    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            torchOn = SystemActionController.toggleFlashlight(context)
-            if (PixelShadeConfig.autoCloseTile(context)) closeShade()
-        }
-    }
-
-    BackHandler(enabled = !closing) {
-        if (shadeState == ShadeState.QUICK_SETTINGS) collapseQuickSettings() else closeShade()
-    }
+    if (externalMotion == null) BackHandler { motion.back() }
 
     fun launchAndClose(intent: Intent) {
         val launched = runCatching {
@@ -248,33 +240,34 @@ private fun Pixel17RuntimeShade(
         if (launched) onFinish()
     }
 
-    val shadeStateGestureModifier = Modifier.pointerInput(shadeState, closing) {
+    val shadeStateGestureModifier = Modifier.pointerInput(motion, stagePx) {
+        val dragTracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
+        var start = 1
         detectVerticalDragGestures(
-            onDragStart = { shadeDragDistance = 0f },
-            onVerticalDrag = { _, dragAmount -> shadeDragDistance += dragAmount },
-            onDragEnd = {
-                when {
-                    shadeDragDistance >= dragThresholdPx && shadeState == ShadeState.NOTIFICATIONS -> {
-                        shadeState = ShadeState.QUICK_SETTINGS
-                        Log.i("PixelShade.Panel", "shade state=quick_settings")
-                    }
-                    shadeDragDistance <= -dragThresholdPx && shadeState == ShadeState.QUICK_SETTINGS -> collapseQuickSettings()
-                    shadeDragDistance <= -dragThresholdPx && shadeState == ShadeState.NOTIFICATIONS -> closeShade()
-                }
-                shadeDragDistance = 0f
+            onDragStart = {
+                start = if (motion.position >= 1.5f) 2 else 1
+                dragTracker.resetTracking()
+                motion.interrupt()
             },
-            onDragCancel = { shadeDragDistance = 0f }
+            onVerticalDrag = { change, dragAmount ->
+                dragTracker.addPosition(change.uptimeMillis, change.position)
+                motion.dragTo(motion.position + dragAmount / stagePx)
+            },
+            onDragEnd = {
+                val velocity = runCatching { dragTracker.calculateVelocity().y }.getOrDefault(0f)
+                motion.settle(velocity / stagePx, start)
+            },
+            onDragCancel = { motion.animateTo(start) }
         )
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(motion) {
         wifiOn = SystemActionController.wifiEnabled(context)
         mobileOn = SystemActionController.mobileDataEnabled(context)
         bluetoothOn = SystemActionController.bluetoothEnabled(context)
         dndOn = SystemActionController.dndEnabled(context)
         rotationOn = SystemActionController.rotationEnabled(context)
-        progress.snapTo(0f)
-        progress.animateTo(1f, tween(durationMillis = openDurationMs, easing = FastOutSlowInEasing))
+        if (externalMotion == null) motion.animateTo(if (startState == ShadeState.QUICK_SETTINGS) 2 else 1)
     }
 
     val tiles = listOf(
@@ -297,7 +290,8 @@ private fun Pixel17RuntimeShade(
                     torchOn = SystemActionController.toggleFlashlight(context)
                 } else {
                     canAutoClose = false
-                    cameraPermission.launch(Manifest.permission.CAMERA)
+                    if (cameraPermission != null) cameraPermission.launch(Manifest.permission.CAMERA)
+                    else launchAndClose(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + context.packageName)))
                 }
             }
             "dnd" -> dndOn = SystemActionController.toggleDnd(context)
@@ -323,9 +317,10 @@ private fun Pixel17RuntimeShade(
     val autoExpandNotifications = PixelShadeConfig.autoExpandNotifications(context)
 
     Surface(
-        modifier = Modifier.fillMaxSize().graphicsLayer {
-            alpha = progress.value.coerceIn(0f, 1f)
-            translationY = -(1f - progress.value) * 54f
+        modifier = Modifier.fillMaxSize().drawWithContent {
+            // The panel is revealed from the top as its actual gesture position moves.
+            // Content keeps its geometry; only the visible bottom edge advances.
+            clipRect(bottom = size.height * motion.reveal) { this@drawWithContent.drawContent() }
         },
         color = palette.panel.copy(alpha = opacity)
     ) {
@@ -345,13 +340,16 @@ private fun Pixel17RuntimeShade(
                         Column(Modifier.weight(1f)) {
                             Text(
                                 systemStatus.time,
-                                style = if (qsExpansion < .5f) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.displaySmall,
+                                style = MaterialTheme.typography.headlineSmall.copy(
+                                    fontSize = (24f + 12f * qsExpansion).sp,
+                                    lineHeight = (32f + 12f * qsExpansion).sp
+                                ),
                                 fontWeight = FontWeight.Medium,
                                 color = headerText
                             )
                             Text(
                                 systemStatus.date,
-                                style = if (qsExpansion < .5f) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = (14f + 2f * qsExpansion).sp),
                                 color = palette.secondaryText
                             )
                         }
@@ -514,8 +512,8 @@ private fun Pixel17RuntimeShade(
             }
 
             item {
-                RuntimeDismissHandle(handleColor = handleColor) {
-                    if (shadeState == ShadeState.QUICK_SETTINGS) collapseQuickSettings() else closeShade()
+                RuntimeDismissHandle(handleColor = handleColor, gesture = shadeStateGestureModifier) {
+                    motion.back()
                 }
             }
         }
@@ -661,24 +659,10 @@ private fun interpolateShadeDp(start: Dp, end: Dp, progress: Float): Dp =
 
 
 @Composable
-private fun RuntimeDismissHandle(handleColor: Color, onClose: () -> Unit) {
-    val density = LocalDensity.current
-    val thresholdPx = with(density) { 36.dp.toPx() }
-    var dragDistance by remember { mutableFloatStateOf(0f) }
-
+private fun RuntimeDismissHandle(handleColor: Color, gesture: Modifier, onClose: () -> Unit) {
     Box(
         modifier = Modifier.fillMaxWidth().height(38.dp)
-            .pointerInput(thresholdPx) {
-                detectVerticalDragGestures(
-                    onDragStart = { dragDistance = 0f },
-                    onVerticalDrag = { _, dragAmount -> dragDistance += dragAmount },
-                    onDragEnd = {
-                        if (dragDistance <= -thresholdPx) onClose()
-                        dragDistance = 0f
-                    },
-                    onDragCancel = { dragDistance = 0f }
-                )
-            }
+            .then(gesture)
             .clickable(onClick = onClose),
         contentAlignment = Alignment.Center
     ) {
