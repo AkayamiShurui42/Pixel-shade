@@ -344,6 +344,8 @@ private fun PixelShadeSetup(
                     OutlinedButton(
                         enabled = shizukuGranted,
                         onClick = {
+                            PixelShadeConfig.prefs(context).edit()
+                                .putBoolean(PixelShadeConfig.KEY_SUPPRESS_STOCK_SHADE, false).apply()
                             StatusBarSuppression.setExpansionDisabled(context, false) { _, detail ->
                                 operationMessage = detail
                                 refresh++

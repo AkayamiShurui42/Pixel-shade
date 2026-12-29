@@ -1,6 +1,9 @@
 package com.crimson.pixelshade
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -27,6 +30,9 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,9 +59,16 @@ import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.roundToInt
+import kotlin.math.abs
 
 class PixelShadePanelV2Activity : ComponentActivity() {
     private lateinit var insetsController: WindowInsetsControllerCompat
+    private var receiverRegistered = false
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            finishAndRemoveTask()
+        }
+    }
 
     companion object {
         /** Used only by the editor preview; trigger gestures always begin at notifications. */
@@ -64,6 +77,15 @@ class PixelShadePanelV2Activity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Preview does not require the trigger service, but notification contents
+        // must not be exposed on the lock screen.
+        if (getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false) {
+            finishAndRemoveTask()
+            return
+        }
+        ContextCompat.registerReceiver(this, screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
+        receiverRegistered = true
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         enableEdgeToEdge()
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -102,7 +124,7 @@ class PixelShadePanelV2Activity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        hidePanelStatusBar()
+        if (::insetsController.isInitialized) hidePanelStatusBar()
     }
 
     override fun onPause() {
@@ -113,6 +135,8 @@ class PixelShadePanelV2Activity : ComponentActivity() {
 
     override fun onDestroy() {
         restoreSystemStatusBar()
+        if (receiverRegistered) runCatching { unregisterReceiver(screenReceiver) }
+        receiverRegistered = false
         super.onDestroy()
     }
 
@@ -292,8 +316,9 @@ private fun Pixel17RuntimeShade(
     } else {
         notifications.filterNot { hidePersistent && it.ongoing }
     }
-    val mediaNotification = visibleNotifications.firstOrNull { it.isMedia }
-    val regularNotifications = visibleNotifications.filterNot { it.key == mediaNotification?.key }
+    val mediaNotifications = visibleNotifications.filter { it.isMedia }
+    val regularNotifications = visibleNotifications.filterNot { it.isMedia }
+    val listenerConnected = PixelShadeNotificationStore.connected.value
     val removeNotificationSpacing = PixelShadeConfig.removeNotificationSpacing(context)
     val autoExpandNotifications = PixelShadeConfig.autoExpandNotifications(context)
 
@@ -394,15 +419,7 @@ private fun Pixel17RuntimeShade(
             if (shadeState == ShadeState.QUICK_SETTINGS) {
                 item {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            repeat(3) { index ->
-                                Surface(
-                                    Modifier.size(if (index == 0) 7.dp else 5.dp),
-                                    shape = CircleShape,
-                                    color = if (index == 0) palette.primaryText else palette.secondaryText.copy(alpha = .45f)
-                                ) {}
-                            }
-                        }
+                        Spacer(Modifier.weight(1f))
                         IconButton(onClick = { launchAndClose(Intent(context, MainActivity::class.java)) }) {
                             Icon(Icons.Default.Edit, "Edit Quick Settings", tint = footerText)
                         }
@@ -429,18 +446,20 @@ private fun Pixel17RuntimeShade(
                 }
             }
 
-            if (shadeState == ShadeState.NOTIFICATIONS && mediaNotification != null) {
-                item { RuntimeMediaCard(mediaNotification, palette, notificationBackground, onFinish) }
+            if (shadeState == ShadeState.NOTIFICATIONS && mediaNotifications.isNotEmpty()) {
+                item {
+                    RuntimeMediaPager(mediaNotifications, palette, notificationBackground, onFinish)
+                }
             }
 
             if (shadeState == ShadeState.NOTIFICATIONS && showNotifications && regularNotifications.isNotEmpty()) {
                 item {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("Notifications", style = MaterialTheme.typography.titleSmall, color = palette.secondaryText, modifier = Modifier.weight(1f))
-                        if (regularNotifications.any { it.clearable }) {
+                        if (regularNotifications.any { it.clearable && !it.ongoing }) {
                             TextButton(onClick = {
-                                PixelShadeNotificationStore.clearAll()
-                                if (PixelShadeConfig.autoCloseAfterClear(context)) closeShade()
+                                val issued = PixelShadeNotificationStore.clearVisible(regularNotifications)
+                                if (issued > 0 && PixelShadeConfig.autoCloseAfterClear(context)) closeShade()
                             }) { Text("Clear all") }
                         }
                     }
@@ -449,7 +468,9 @@ private fun Pixel17RuntimeShade(
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             regularNotifications.forEach { item ->
-                                RuntimeNotificationCard(item, palette, notificationBackground, autoExpandNotifications, onFinish)
+                                key(item.key) {
+                                    RuntimeNotificationCard(item, palette, notificationBackground, autoExpandNotifications, onFinish)
+                                }
                             }
                         }
                     }
@@ -458,11 +479,11 @@ private fun Pixel17RuntimeShade(
                         RuntimeNotificationCard(regularNotifications[index], palette, notificationBackground, autoExpandNotifications, onFinish)
                     }
                 }
-            } else if (shadeState == ShadeState.NOTIFICATIONS && showNotifications && mediaNotification == null) {
+            } else if (shadeState == ShadeState.NOTIFICATIONS && showNotifications && mediaNotifications.isEmpty()) {
                 item {
                     Column(Modifier.fillMaxWidth().padding(vertical = 30.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Default.EmojiEvents, null, Modifier.size(28.dp), tint = palette.secondaryText)
-                        Text("You're all caught up", color = palette.secondaryText)
+                        Text(if (listenerConnected) "You're all caught up" else "Notification access disconnected", color = palette.secondaryText)
                     }
                 }
             } else if (shadeState == ShadeState.QUICK_SETTINGS && showNotifications && regularNotifications.isNotEmpty()) {
@@ -817,9 +838,32 @@ private fun RuntimeCustomArtwork(tile: PixelShadeTile, palette: PixelShadePalett
 
 @Composable
 private fun RuntimeNotificationCard(item: ShadeNotification, palette: PixelShadePalette, background: Color, expanded: Boolean, onFinish: () -> Unit) {
-    val clickable = if (item.contentIntent != null) Modifier.fillMaxWidth().clickable {
+    val context = LocalContext.current
+    var contentExpanded by remember(item.key, expanded) { mutableStateOf(expanded) }
+    var replyAction by remember(item.key) { mutableStateOf<ShadeNotificationAction?>(null) }
+    var replyText by remember(item.key) { mutableStateOf("") }
+    var replyFailed by remember(item.key) { mutableStateOf(false) }
+    var drag by remember(item.key) { mutableFloatStateOf(0f) }
+    val clearable = item.clearable && !item.ongoing
+    val swipeThreshold = with(LocalDensity.current) { 88.dp.toPx() }
+    val swipe = if (clearable) Modifier.pointerInput(item.key, swipeThreshold) {
+        detectHorizontalDragGestures(
+            onDragStart = { drag = 0f },
+            onDragEnd = {
+                if (abs(drag) >= swipeThreshold) PixelShadeNotificationStore.dismiss(item.key)
+                drag = 0f
+            },
+            onDragCancel = { drag = 0f },
+            onHorizontalDrag = { change, amount -> change.consume(); drag += amount }
+        )
+    } else Modifier
+    val base = Modifier.fillMaxWidth().then(swipe).graphicsLayer {
+        translationX = drag
+        alpha = (1f - abs(drag) / (swipeThreshold * 3f)).coerceIn(.35f, 1f)
+    }
+    val clickable = if (item.contentIntent != null) base.clickable {
         PixelShadeNotificationStore.open(item) { onFinish() }
-    } else Modifier.fillMaxWidth()
+    } else base
     val duplicateTitle = item.title.trim().equals(item.appLabel.trim(), ignoreCase = true)
     val verticalPadding = if (item.ongoing) 8.dp else 10.dp
     val cardShape = if (item.ongoing) 16.dp else 20.dp
@@ -831,23 +875,73 @@ private fun RuntimeNotificationCard(item: ShadeNotification, palette: PixelShade
                 Spacer(Modifier.width(8.dp))
                 Text(item.appLabel, style = MaterialTheme.typography.labelMedium, color = palette.secondaryText, modifier = Modifier.weight(1f), maxLines = 1)
                 Text(notificationTimestamp(item.postTime), style = MaterialTheme.typography.labelSmall, color = palette.secondaryText, maxLines = 1)
-                if (item.clearable) {
+                if (item.text.isNotBlank() || item.actions.isNotEmpty()) {
+                    IconButton(onClick = { contentExpanded = !contentExpanded }, modifier = Modifier.size(28.dp)) {
+                        Icon(if (contentExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            if (contentExpanded) "Collapse notification" else "Expand notification",
+                            Modifier.size(18.dp), tint = palette.secondaryText)
+                    }
+                }
+                if (clearable) {
                     IconButton(onClick = { PixelShadeNotificationStore.dismiss(item.key) }, modifier = Modifier.size(28.dp)) {
                         Icon(Icons.Default.Close, "Dismiss", Modifier.size(16.dp), tint = palette.secondaryText)
                     }
                 }
             }
             if (!duplicateTitle && item.title.isNotBlank()) {
-                Text(item.title, style = if (item.ongoing) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.titleMedium, fontWeight = if (item.ongoing) FontWeight.Medium else FontWeight.SemiBold, color = palette.primaryText, maxLines = if (expanded) 2 else 1)
+                Text(item.title, style = if (item.ongoing) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.titleMedium, fontWeight = if (item.ongoing) FontWeight.Medium else FontWeight.SemiBold, color = palette.primaryText, maxLines = if (contentExpanded) 2 else 1)
             }
             if (item.text.isNotBlank()) {
-                Text(item.text, style = MaterialTheme.typography.bodyMedium, color = palette.secondaryText, maxLines = if (expanded) 6 else 1)
+                Text(item.text, style = MaterialTheme.typography.bodyMedium, color = palette.secondaryText, maxLines = if (contentExpanded) 6 else 1)
             }
-            if (item.actions.isNotEmpty()) {
+            if (contentExpanded && item.actions.isNotEmpty()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     item.actions.take(3).forEach { action ->
-                        TextButton(onClick = { PixelShadeNotificationStore.runAction(item, action) }) { Text(action.title, maxLines = 1) }
+                        val freeForm = action.remoteInputs.any { it.allowFreeFormInput }
+                        TextButton(
+                            enabled = action.pendingIntent != null && (action.remoteInputs.isEmpty() || freeForm),
+                            onClick = {
+                                if (freeForm) {
+                                    replyAction = action
+                                    replyFailed = false
+                                } else PixelShadeNotificationStore.runAction(item, action)
+                            }
+                        ) { Text(action.title, maxLines = 1) }
                     }
+                }
+                replyAction?.let { action ->
+                    OutlinedTextField(
+                        value = replyText, onValueChange = { replyText = it; replyFailed = false },
+                        modifier = Modifier.fillMaxWidth(), label = { Text("Reply") },
+                        trailingIcon = {
+                            IconButton(enabled = replyText.isNotBlank(), onClick = {
+                                if (PixelShadeNotificationStore.reply(context, item, action, replyText)) {
+                                    replyText = ""; replyAction = null; replyFailed = false
+                                } else replyFailed = true
+                            }) { Icon(Icons.Default.Send, "Send reply") }
+                        },
+                        isError = replyFailed, supportingText = { if (replyFailed) Text("Reply could not be sent") }
+                    )
+                    TextButton(onClick = { replyAction = null; replyText = ""; replyFailed = false }) { Text("Cancel") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuntimeMediaPager(items: List<ShadeNotification>, palette: PixelShadePalette, background: Color, onFinish: () -> Unit) {
+    if (items.isEmpty()) return
+    val pages = rememberPagerState(pageCount = { items.size })
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        HorizontalPager(state = pages, key = { items[it].key }, pageSpacing = 8.dp) { index ->
+            items.getOrNull(index)?.let { RuntimeMediaCard(it, palette, background, onFinish) }
+        }
+        if (items.size > 1) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                items.indices.forEach { index ->
+                    Surface(Modifier.padding(3.dp).size(if (index == pages.currentPage) 7.dp else 5.dp),
+                        shape = CircleShape, color = if (index == pages.currentPage) palette.primaryText else palette.secondaryText.copy(alpha = .45f)) {}
                 }
             }
         }
