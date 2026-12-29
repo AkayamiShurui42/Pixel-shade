@@ -1,6 +1,9 @@
 package com.crimson.pixelshade
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -27,6 +30,9 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,6 +42,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -46,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -53,9 +62,16 @@ import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.roundToInt
+import kotlin.math.abs
 
 class PixelShadePanelV2Activity : ComponentActivity() {
     private lateinit var insetsController: WindowInsetsControllerCompat
+    private var receiverRegistered = false
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            finishAndRemoveTask()
+        }
+    }
 
     companion object {
         /** Used only by the editor preview; trigger gestures always begin at notifications. */
@@ -64,6 +80,15 @@ class PixelShadePanelV2Activity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Preview does not require the trigger service, but notification contents
+        // must not be exposed on the lock screen.
+        if (getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false) {
+            finishAndRemoveTask()
+            return
+        }
+        ContextCompat.registerReceiver(this, screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
+        receiverRegistered = true
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         enableEdgeToEdge()
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -83,11 +108,7 @@ class PixelShadePanelV2Activity : ComponentActivity() {
             }
         }
         setContent {
-            val dark = androidx.compose.foundation.isSystemInDarkTheme()
-            val scheme = if (Build.VERSION.SDK_INT >= 31) {
-                if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
-            } else if (dark) darkColorScheme() else lightColorScheme()
-            MaterialTheme(colorScheme = scheme) {
+            PixelShadeRuntimeTheme {
                 Pixel17RuntimeShade(
                     startState = if (intent.getBooleanExtra(EXTRA_START_EXPANDED, false)) {
                         ShadeState.QUICK_SETTINGS
@@ -102,7 +123,7 @@ class PixelShadePanelV2Activity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        hidePanelStatusBar()
+        if (::insetsController.isInitialized) hidePanelStatusBar()
     }
 
     override fun onPause() {
@@ -113,6 +134,8 @@ class PixelShadePanelV2Activity : ComponentActivity() {
 
     override fun onDestroy() {
         restoreSystemStatusBar()
+        if (receiverRegistered) runCatching { unregisterReceiver(screenReceiver) }
+        receiverRegistered = false
         super.onDestroy()
     }
 
@@ -139,9 +162,20 @@ internal data class RuntimeTile(
 )
 
 @Composable
-private fun Pixel17RuntimeShade(
+internal fun PixelShadeRuntimeTheme(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val scheme = if (Build.VERSION.SDK_INT >= 31) {
+        if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    } else if (dark) darkColorScheme() else lightColorScheme()
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+@Composable
+internal fun Pixel17RuntimeShade(
     startState: ShadeState,
-    onFinish: () -> Unit
+    onFinish: () -> Unit,
+    externalMotion: ShadeMotionController? = null
 ) {
     val context = LocalContext.current
     val palette = rememberPixelShadePalette(context, MaterialTheme.colorScheme)
@@ -151,8 +185,6 @@ private fun Pixel17RuntimeShade(
     val customTiles = remember { PixelShadeTileStore.load(context) }
     val notifications = PixelShadeNotificationStore.items
     val systemStatus = rememberRuntimeSystemStatus(context)
-    val openDurationMs = remember { PixelShadeConfig.openDurationMs(context).coerceIn(80, 1_000) }
-    val closeDurationMs = remember { PixelShadeConfig.closeDurationMs(context).coerceIn(80, 1_000) }
     val showHeader = PixelShadeConfig.showPanelHeader(context)
     val showSystemIcons = PixelShadeConfig.showSystemIcons(context)
     val showFooter = PixelShadeConfig.showPanelFooter(context)
@@ -175,46 +207,30 @@ private fun Pixel17RuntimeShade(
     var torchOn by remember { mutableStateOf(SystemActionController.torchEnabled()) }
     var dndOn by remember { mutableStateOf(SystemActionController.dndEnabled(context)) }
     var rotationOn by remember { mutableStateOf(SystemActionController.rotationEnabled(context)) }
-    var closing by remember { mutableStateOf(false) }
-    var shadeState by remember { mutableStateOf(startState) }
-    val qsExpansion by animateFloatAsState(
-        targetValue = shadeState.quickSettingsExpansion(),
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
-    )
-    val dragThresholdPx = with(LocalDensity.current) { 42.dp.toPx() }
-    var shadeDragDistance by remember { mutableFloatStateOf(0f) }
+    val latestFinish by rememberUpdatedState(onFinish)
+    val motion = remember(externalMotion) {
+        externalMotion ?: ShadeMotionController(context) { latestFinish() }
+    }
+    DisposableEffect(motion) {
+        onDispose { if (externalMotion == null) motion.dispose() }
+    }
+    val qsExpansion = motion.expansion
+    val shadeState = if (qsExpansion >= .55f) ShadeState.QUICK_SETTINGS else ShadeState.NOTIFICATIONS
+    val stagePx = with(LocalDensity.current) { 300.dp.toPx() }
 
-    val progress = remember { androidx.compose.animation.core.Animatable(0f) }
-    val scope = rememberCoroutineScope()
+    fun closeShade() = motion.animateTo(0)
+    fun collapseQuickSettings() = motion.animateTo(1)
 
-    fun closeShade() {
-        if (closing) return
-        closing = true
-        shadeState = ShadeState.CLOSED
-        Log.i("PixelShade.Panel", "shade state=closed")
-        scope.launch {
-            progress.animateTo(0f, tween(durationMillis = closeDurationMs, easing = FastOutSlowInEasing))
-            onFinish()
+    val cameraPermission = if (externalMotion == null) {
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                torchOn = SystemActionController.toggleFlashlight(context)
+                if (PixelShadeConfig.autoCloseTile(context)) closeShade()
+            }
         }
-    }
+    } else null
 
-    fun collapseQuickSettings() {
-        if (shadeState == ShadeState.QUICK_SETTINGS) {
-            shadeState = ShadeState.NOTIFICATIONS
-            Log.i("PixelShade.Panel", "shade state=notifications")
-        }
-    }
-
-    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            torchOn = SystemActionController.toggleFlashlight(context)
-            if (PixelShadeConfig.autoCloseTile(context)) closeShade()
-        }
-    }
-
-    BackHandler(enabled = !closing) {
-        if (shadeState == ShadeState.QUICK_SETTINGS) collapseQuickSettings() else closeShade()
-    }
+    if (externalMotion == null) BackHandler { motion.back() }
 
     fun launchAndClose(intent: Intent) {
         val launched = runCatching {
@@ -224,33 +240,34 @@ private fun Pixel17RuntimeShade(
         if (launched) onFinish()
     }
 
-    val shadeStateGestureModifier = Modifier.pointerInput(shadeState, closing) {
+    val shadeStateGestureModifier = Modifier.pointerInput(motion, stagePx) {
+        val dragTracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
+        var start = 1
         detectVerticalDragGestures(
-            onDragStart = { shadeDragDistance = 0f },
-            onVerticalDrag = { _, dragAmount -> shadeDragDistance += dragAmount },
-            onDragEnd = {
-                when {
-                    shadeDragDistance >= dragThresholdPx && shadeState == ShadeState.NOTIFICATIONS -> {
-                        shadeState = ShadeState.QUICK_SETTINGS
-                        Log.i("PixelShade.Panel", "shade state=quick_settings")
-                    }
-                    shadeDragDistance <= -dragThresholdPx && shadeState == ShadeState.QUICK_SETTINGS -> collapseQuickSettings()
-                    shadeDragDistance <= -dragThresholdPx && shadeState == ShadeState.NOTIFICATIONS -> closeShade()
-                }
-                shadeDragDistance = 0f
+            onDragStart = {
+                start = if (motion.position >= 1.5f) 2 else 1
+                dragTracker.resetTracking()
+                motion.interrupt()
             },
-            onDragCancel = { shadeDragDistance = 0f }
+            onVerticalDrag = { change, dragAmount ->
+                dragTracker.addPosition(change.uptimeMillis, change.position)
+                motion.dragTo(motion.position + dragAmount / stagePx)
+            },
+            onDragEnd = {
+                val velocity = runCatching { dragTracker.calculateVelocity().y }.getOrDefault(0f)
+                motion.settle(velocity / stagePx, start)
+            },
+            onDragCancel = { motion.animateTo(start) }
         )
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(motion) {
         wifiOn = SystemActionController.wifiEnabled(context)
         mobileOn = SystemActionController.mobileDataEnabled(context)
         bluetoothOn = SystemActionController.bluetoothEnabled(context)
         dndOn = SystemActionController.dndEnabled(context)
         rotationOn = SystemActionController.rotationEnabled(context)
-        progress.snapTo(0f)
-        progress.animateTo(1f, tween(durationMillis = openDurationMs, easing = FastOutSlowInEasing))
+        if (externalMotion == null) motion.animateTo(if (startState == ShadeState.QUICK_SETTINGS) 2 else 1)
     }
 
     val tiles = listOf(
@@ -273,7 +290,8 @@ private fun Pixel17RuntimeShade(
                     torchOn = SystemActionController.toggleFlashlight(context)
                 } else {
                     canAutoClose = false
-                    cameraPermission.launch(Manifest.permission.CAMERA)
+                    if (cameraPermission != null) cameraPermission.launch(Manifest.permission.CAMERA)
+                    else launchAndClose(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + context.packageName)))
                 }
             }
             "dnd" -> dndOn = SystemActionController.toggleDnd(context)
@@ -292,15 +310,17 @@ private fun Pixel17RuntimeShade(
     } else {
         notifications.filterNot { hidePersistent && it.ongoing }
     }
-    val mediaNotification = visibleNotifications.firstOrNull { it.isMedia }
-    val regularNotifications = visibleNotifications.filterNot { it.key == mediaNotification?.key }
+    val mediaNotifications = visibleNotifications.filter { it.isMedia }
+    val regularNotifications = visibleNotifications.filterNot { it.isMedia }
+    val listenerConnected = PixelShadeNotificationStore.connected.value
     val removeNotificationSpacing = PixelShadeConfig.removeNotificationSpacing(context)
     val autoExpandNotifications = PixelShadeConfig.autoExpandNotifications(context)
 
     Surface(
-        modifier = Modifier.fillMaxSize().graphicsLayer {
-            alpha = progress.value.coerceIn(0f, 1f)
-            translationY = -(1f - progress.value) * 54f
+        modifier = Modifier.fillMaxSize().drawWithContent {
+            // The panel is revealed from the top as its actual gesture position moves.
+            // Content keeps its geometry; only the visible bottom edge advances.
+            clipRect(bottom = size.height * motion.reveal) { this@drawWithContent.drawContent() }
         },
         color = palette.panel.copy(alpha = opacity)
     ) {
@@ -320,13 +340,16 @@ private fun Pixel17RuntimeShade(
                         Column(Modifier.weight(1f)) {
                             Text(
                                 systemStatus.time,
-                                style = if (qsExpansion < .5f) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.displaySmall,
+                                style = MaterialTheme.typography.headlineSmall.copy(
+                                    fontSize = (24f + 12f * qsExpansion).sp,
+                                    lineHeight = (32f + 12f * qsExpansion).sp
+                                ),
                                 fontWeight = FontWeight.Medium,
                                 color = headerText
                             )
                             Text(
                                 systemStatus.date,
-                                style = if (qsExpansion < .5f) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = (14f + 2f * qsExpansion).sp),
                                 color = palette.secondaryText
                             )
                         }
@@ -394,15 +417,7 @@ private fun Pixel17RuntimeShade(
             if (shadeState == ShadeState.QUICK_SETTINGS) {
                 item {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            repeat(3) { index ->
-                                Surface(
-                                    Modifier.size(if (index == 0) 7.dp else 5.dp),
-                                    shape = CircleShape,
-                                    color = if (index == 0) palette.primaryText else palette.secondaryText.copy(alpha = .45f)
-                                ) {}
-                            }
-                        }
+                        Spacer(Modifier.weight(1f))
                         IconButton(onClick = { launchAndClose(Intent(context, MainActivity::class.java)) }) {
                             Icon(Icons.Default.Edit, "Edit Quick Settings", tint = footerText)
                         }
@@ -429,18 +444,20 @@ private fun Pixel17RuntimeShade(
                 }
             }
 
-            if (shadeState == ShadeState.NOTIFICATIONS && mediaNotification != null) {
-                item { RuntimeMediaCard(mediaNotification, palette, notificationBackground, onFinish) }
+            if (shadeState == ShadeState.NOTIFICATIONS && mediaNotifications.isNotEmpty()) {
+                item {
+                    RuntimeMediaPager(mediaNotifications, palette, notificationBackground, onFinish)
+                }
             }
 
             if (shadeState == ShadeState.NOTIFICATIONS && showNotifications && regularNotifications.isNotEmpty()) {
                 item {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("Notifications", style = MaterialTheme.typography.titleSmall, color = palette.secondaryText, modifier = Modifier.weight(1f))
-                        if (regularNotifications.any { it.clearable }) {
+                        if (regularNotifications.any { it.clearable && !it.ongoing }) {
                             TextButton(onClick = {
-                                PixelShadeNotificationStore.clearAll()
-                                if (PixelShadeConfig.autoCloseAfterClear(context)) closeShade()
+                                val issued = PixelShadeNotificationStore.clearVisible(regularNotifications)
+                                if (issued > 0 && PixelShadeConfig.autoCloseAfterClear(context)) closeShade()
                             }) { Text("Clear all") }
                         }
                     }
@@ -449,7 +466,9 @@ private fun Pixel17RuntimeShade(
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             regularNotifications.forEach { item ->
-                                RuntimeNotificationCard(item, palette, notificationBackground, autoExpandNotifications, onFinish)
+                                key(item.key) {
+                                    RuntimeNotificationCard(item, palette, notificationBackground, autoExpandNotifications, onFinish)
+                                }
                             }
                         }
                     }
@@ -458,11 +477,11 @@ private fun Pixel17RuntimeShade(
                         RuntimeNotificationCard(regularNotifications[index], palette, notificationBackground, autoExpandNotifications, onFinish)
                     }
                 }
-            } else if (shadeState == ShadeState.NOTIFICATIONS && showNotifications && mediaNotification == null) {
+            } else if (shadeState == ShadeState.NOTIFICATIONS && showNotifications && mediaNotifications.isEmpty()) {
                 item {
                     Column(Modifier.fillMaxWidth().padding(vertical = 30.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Default.EmojiEvents, null, Modifier.size(28.dp), tint = palette.secondaryText)
-                        Text("You're all caught up", color = palette.secondaryText)
+                        Text(if (listenerConnected) "You're all caught up" else "Notification access disconnected", color = palette.secondaryText)
                     }
                 }
             } else if (shadeState == ShadeState.QUICK_SETTINGS && showNotifications && regularNotifications.isNotEmpty()) {
@@ -493,8 +512,8 @@ private fun Pixel17RuntimeShade(
             }
 
             item {
-                RuntimeDismissHandle(handleColor = handleColor) {
-                    if (shadeState == ShadeState.QUICK_SETTINGS) collapseQuickSettings() else closeShade()
+                RuntimeDismissHandle(handleColor = handleColor, gesture = shadeStateGestureModifier) {
+                    motion.back()
                 }
             }
         }
@@ -640,24 +659,10 @@ private fun interpolateShadeDp(start: Dp, end: Dp, progress: Float): Dp =
 
 
 @Composable
-private fun RuntimeDismissHandle(handleColor: Color, onClose: () -> Unit) {
-    val density = LocalDensity.current
-    val thresholdPx = with(density) { 36.dp.toPx() }
-    var dragDistance by remember { mutableFloatStateOf(0f) }
-
+private fun RuntimeDismissHandle(handleColor: Color, gesture: Modifier, onClose: () -> Unit) {
     Box(
         modifier = Modifier.fillMaxWidth().height(38.dp)
-            .pointerInput(thresholdPx) {
-                detectVerticalDragGestures(
-                    onDragStart = { dragDistance = 0f },
-                    onVerticalDrag = { _, dragAmount -> dragDistance += dragAmount },
-                    onDragEnd = {
-                        if (dragDistance <= -thresholdPx) onClose()
-                        dragDistance = 0f
-                    },
-                    onDragCancel = { dragDistance = 0f }
-                )
-            }
+            .then(gesture)
             .clickable(onClick = onClose),
         contentAlignment = Alignment.Center
     ) {
@@ -817,9 +822,32 @@ private fun RuntimeCustomArtwork(tile: PixelShadeTile, palette: PixelShadePalett
 
 @Composable
 private fun RuntimeNotificationCard(item: ShadeNotification, palette: PixelShadePalette, background: Color, expanded: Boolean, onFinish: () -> Unit) {
-    val clickable = if (item.contentIntent != null) Modifier.fillMaxWidth().clickable {
+    val context = LocalContext.current
+    var contentExpanded by remember(item.key, expanded) { mutableStateOf(expanded) }
+    var replyAction by remember(item.key) { mutableStateOf<ShadeNotificationAction?>(null) }
+    var replyText by remember(item.key) { mutableStateOf("") }
+    var replyFailed by remember(item.key) { mutableStateOf(false) }
+    var drag by remember(item.key) { mutableFloatStateOf(0f) }
+    val clearable = item.clearable && !item.ongoing
+    val swipeThreshold = with(LocalDensity.current) { 88.dp.toPx() }
+    val swipe = if (clearable) Modifier.pointerInput(item.key, swipeThreshold) {
+        detectHorizontalDragGestures(
+            onDragStart = { drag = 0f },
+            onDragEnd = {
+                if (abs(drag) >= swipeThreshold) PixelShadeNotificationStore.dismiss(item.key)
+                drag = 0f
+            },
+            onDragCancel = { drag = 0f },
+            onHorizontalDrag = { change, amount -> change.consume(); drag += amount }
+        )
+    } else Modifier
+    val base = Modifier.fillMaxWidth().then(swipe).graphicsLayer {
+        translationX = drag
+        alpha = (1f - abs(drag) / (swipeThreshold * 3f)).coerceIn(.35f, 1f)
+    }
+    val clickable = if (item.contentIntent != null) base.clickable {
         PixelShadeNotificationStore.open(item) { onFinish() }
-    } else Modifier.fillMaxWidth()
+    } else base
     val duplicateTitle = item.title.trim().equals(item.appLabel.trim(), ignoreCase = true)
     val verticalPadding = if (item.ongoing) 8.dp else 10.dp
     val cardShape = if (item.ongoing) 16.dp else 20.dp
@@ -831,23 +859,73 @@ private fun RuntimeNotificationCard(item: ShadeNotification, palette: PixelShade
                 Spacer(Modifier.width(8.dp))
                 Text(item.appLabel, style = MaterialTheme.typography.labelMedium, color = palette.secondaryText, modifier = Modifier.weight(1f), maxLines = 1)
                 Text(notificationTimestamp(item.postTime), style = MaterialTheme.typography.labelSmall, color = palette.secondaryText, maxLines = 1)
-                if (item.clearable) {
+                if (item.text.isNotBlank() || item.actions.isNotEmpty()) {
+                    IconButton(onClick = { contentExpanded = !contentExpanded }, modifier = Modifier.size(28.dp)) {
+                        Icon(if (contentExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            if (contentExpanded) "Collapse notification" else "Expand notification",
+                            Modifier.size(18.dp), tint = palette.secondaryText)
+                    }
+                }
+                if (clearable) {
                     IconButton(onClick = { PixelShadeNotificationStore.dismiss(item.key) }, modifier = Modifier.size(28.dp)) {
                         Icon(Icons.Default.Close, "Dismiss", Modifier.size(16.dp), tint = palette.secondaryText)
                     }
                 }
             }
             if (!duplicateTitle && item.title.isNotBlank()) {
-                Text(item.title, style = if (item.ongoing) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.titleMedium, fontWeight = if (item.ongoing) FontWeight.Medium else FontWeight.SemiBold, color = palette.primaryText, maxLines = if (expanded) 2 else 1)
+                Text(item.title, style = if (item.ongoing) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.titleMedium, fontWeight = if (item.ongoing) FontWeight.Medium else FontWeight.SemiBold, color = palette.primaryText, maxLines = if (contentExpanded) 2 else 1)
             }
             if (item.text.isNotBlank()) {
-                Text(item.text, style = MaterialTheme.typography.bodyMedium, color = palette.secondaryText, maxLines = if (expanded) 6 else 1)
+                Text(item.text, style = MaterialTheme.typography.bodyMedium, color = palette.secondaryText, maxLines = if (contentExpanded) 6 else 1)
             }
-            if (item.actions.isNotEmpty()) {
+            if (contentExpanded && item.actions.isNotEmpty()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     item.actions.take(3).forEach { action ->
-                        TextButton(onClick = { PixelShadeNotificationStore.runAction(item, action) }) { Text(action.title, maxLines = 1) }
+                        val freeForm = action.remoteInputs.any { it.allowFreeFormInput }
+                        TextButton(
+                            enabled = action.pendingIntent != null && (action.remoteInputs.isEmpty() || freeForm),
+                            onClick = {
+                                if (freeForm) {
+                                    replyAction = action
+                                    replyFailed = false
+                                } else PixelShadeNotificationStore.runAction(item, action)
+                            }
+                        ) { Text(action.title, maxLines = 1) }
                     }
+                }
+                replyAction?.let { action ->
+                    OutlinedTextField(
+                        value = replyText, onValueChange = { replyText = it; replyFailed = false },
+                        modifier = Modifier.fillMaxWidth(), label = { Text("Reply") },
+                        trailingIcon = {
+                            IconButton(enabled = replyText.isNotBlank(), onClick = {
+                                if (PixelShadeNotificationStore.reply(context, item, action, replyText)) {
+                                    replyText = ""; replyAction = null; replyFailed = false
+                                } else replyFailed = true
+                            }) { Icon(Icons.Default.Send, "Send reply") }
+                        },
+                        isError = replyFailed, supportingText = { if (replyFailed) Text("Reply could not be sent") }
+                    )
+                    TextButton(onClick = { replyAction = null; replyText = ""; replyFailed = false }) { Text("Cancel") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuntimeMediaPager(items: List<ShadeNotification>, palette: PixelShadePalette, background: Color, onFinish: () -> Unit) {
+    if (items.isEmpty()) return
+    val pages = rememberPagerState(pageCount = { items.size })
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        HorizontalPager(state = pages, key = { items[it].key }, pageSpacing = 8.dp) { index ->
+            items.getOrNull(index)?.let { RuntimeMediaCard(it, palette, background, onFinish) }
+        }
+        if (items.size > 1) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                items.indices.forEach { index ->
+                    Surface(Modifier.padding(3.dp).size(if (index == pages.currentPage) 7.dp else 5.dp),
+                        shape = CircleShape, color = if (index == pages.currentPage) palette.primaryText else palette.secondaryText.copy(alpha = .45f)) {}
                 }
             }
         }

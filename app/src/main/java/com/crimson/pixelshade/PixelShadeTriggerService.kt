@@ -1,7 +1,11 @@
 package com.crimson.pixelshade
 
 import android.app.*
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.IBinder
@@ -12,6 +16,23 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class PixelShadeTriggerService : Service() {
+    companion object {
+        @Volatile private var instance: PixelShadeTriggerService? = null
+        fun hasWorkingTrigger(): Boolean = instance?.triggerAttached == true
+        fun hasWorkingBypassTrigger(): Boolean = instance?.bypassAttached == true
+        fun requestTriggerRefresh() { instance?.rebuildTriggers() }
+    }
+
+    @Volatile private var triggerAttached = false
+    @Volatile private var bypassAttached = false
+    private val bypassViews = mutableSetOf<View>()
+    private var receiverRegistered = false
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            rebuildTriggers()
+            StatusBarSuppression.sync(this@PixelShadeTriggerService)
+        }
+    }
     private lateinit var wm: WindowManager
     private val triggers = mutableListOf<View>()
 
@@ -19,16 +40,22 @@ class PixelShadeTriggerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        ContextCompat.registerReceiver(this, screenReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        receiverRegistered = true
         createChannel()
         startForeground(1717, Notification.Builder(this, "pixel_shade")
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle("Pixel Shade active")
             .setContentText("Gesture triggers are running")
             .build())
-        StatusBarSuppression.restoreIfNeeded(this)
-        StatusBarSuppression.sync(this)
         rebuildTriggers()
+        StatusBarSuppression.sync(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -36,23 +63,25 @@ class PixelShadeTriggerService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        StatusBarSuppression.sync(this)
         rebuildTriggers()
         PixelShadeAccessibilityService.requestTriggerRefresh()
+        StatusBarSuppression.sync(this)
         return START_STICKY
     }
 
     private fun rebuildTriggers() {
         triggers.forEach { runCatching { wm.removeView(it) } }
         triggers.clear()
-        if (!PixelShadeRuntime.isEnabled(this)) return
+        bypassViews.clear()
+        triggerAttached = false
+        bypassAttached = false
+        if (!PixelShadeRuntime.canPresent(this)) return
         if (!Settings.canDrawOverlays(this)) return
-        if (PixelShadeConfig.hideInLandscape(this) && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) return
 
         // Accessibility owns the primary top trigger when connected because that
         // path can also aggressively collapse an OEM shade. The standalone
         // overlay service continues to own the optional secondary edges.
-        if (!PixelShadeAccessibilityService.isConnected()) addTopTrigger()
+        if (!PixelShadeAccessibilityService.hasWorkingTrigger()) addTopTrigger()
         if (PixelShadeConfig.bottomEnabled(this)) addBottomTrigger()
         if (PixelShadeConfig.leftEnabled(this)) addSideTrigger(TriggerEdge.LEFT)
         if (PixelShadeConfig.rightEnabled(this)) addSideTrigger(TriggerEdge.RIGHT)
@@ -91,8 +120,23 @@ class PixelShadeTriggerService : Service() {
             x = (centerX - width / 2).coerceIn(0, (screenW - width).coerceAtLeast(0))
             y = (PixelShadeConfig.triggerOffsetDp(this@PixelShadeTriggerService) * d).roundToInt()
         }
-        wm.addView(view, lp)
-        triggers += view
+        runCatching {
+            wm.addView(view, lp)
+            triggers += view
+            triggerAttached = triggers.any { it.isAttachedToWindow }
+            view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    triggerAttached = triggers.any { it.isAttachedToWindow }
+                    StatusBarSuppression.sync(this@PixelShadeTriggerService)
+                }
+                override fun onViewDetachedFromWindow(v: View) {
+                    triggerAttached = triggers.any { it !== v && it.isAttachedToWindow }
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        StatusBarSuppression.sync(this@PixelShadeTriggerService)
+                    }
+                }
+            })
+        }
     }
 
     private fun addBottomTrigger() {
@@ -122,8 +166,27 @@ class PixelShadeTriggerService : Service() {
             x = (centerX - width / 2).coerceIn(0, (screenW - width).coerceAtLeast(0))
             y = 0
         }
-        wm.addView(view, lp)
-        triggers += view
+        runCatching {
+            wm.addView(view, lp)
+            triggers += view
+            bypassViews += view
+            bypassAttached = bypassViews.any { it.isAttachedToWindow }
+            triggerAttached = triggers.any { it.isAttachedToWindow }
+            view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    bypassAttached = bypassViews.any { it.isAttachedToWindow }
+                    triggerAttached = triggers.any { it.isAttachedToWindow }
+                    StatusBarSuppression.sync(this@PixelShadeTriggerService)
+                }
+                override fun onViewDetachedFromWindow(v: View) {
+                    bypassAttached = bypassViews.any { it !== v && it.isAttachedToWindow }
+                    triggerAttached = triggers.any { it !== v && it.isAttachedToWindow }
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        StatusBarSuppression.sync(this@PixelShadeTriggerService)
+                    }
+                }
+            })
+        }
     }
 
     private fun addSideTrigger(edge: TriggerEdge) {
@@ -150,8 +213,27 @@ class PixelShadeTriggerService : Service() {
             gravity = (if (left) Gravity.START else Gravity.END) or Gravity.TOP
             y = (centerY - height / 2).coerceIn(0, (screenH - height).coerceAtLeast(0))
         }
-        wm.addView(view, lp)
-        triggers += view
+        runCatching {
+            wm.addView(view, lp)
+            triggers += view
+            bypassViews += view
+            bypassAttached = bypassViews.any { it.isAttachedToWindow }
+            triggerAttached = triggers.any { it.isAttachedToWindow }
+            view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    bypassAttached = bypassViews.any { it.isAttachedToWindow }
+                    triggerAttached = triggers.any { it.isAttachedToWindow }
+                    StatusBarSuppression.sync(this@PixelShadeTriggerService)
+                }
+                override fun onViewDetachedFromWindow(v: View) {
+                    bypassAttached = bypassViews.any { it !== v && it.isAttachedToWindow }
+                    triggerAttached = triggers.any { it !== v && it.isAttachedToWindow }
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        StatusBarSuppression.sync(this@PixelShadeTriggerService)
+                    }
+                }
+            })
+        }
     }
 
     private inner class GestureListener(
@@ -167,7 +249,7 @@ class PixelShadeTriggerService : Service() {
         private var lastBottomTapY = 0f
 
         override fun onTouch(v: View, e: MotionEvent): Boolean {
-            if (!PixelShadeRuntime.isEnabled(this@PixelShadeTriggerService)) return false
+            if (!PixelShadeRuntime.canPresent(this@PixelShadeTriggerService)) return false
             val d = resources.displayMetrics.density
             val deadZone = PixelShadeConfig.deadZoneDp(this@PixelShadeTriggerService) * d
             val pullDistance = PixelShadeConfig.pullDistanceDp(this@PixelShadeTriggerService) * d
@@ -180,7 +262,6 @@ class PixelShadeTriggerService : Service() {
                     y0 = e.rawY
                     mode = 0
                     b0 = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-                    if (PixelShadeConfig.suppressStockShade(this@PixelShadeTriggerService)) PixelShadeAccessibilityService.requestCollapse()
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - x0
@@ -249,9 +330,10 @@ class PixelShadeTriggerService : Service() {
     }
 
     private fun openShade() {
-        if (!PixelShadeRuntime.isEnabled(this)) return
-        val launchShade = {
-            startActivity(Intent(this, PixelShadePanelV2Activity::class.java)
+        if (!PixelShadeRuntime.canPresent(this)) return
+        if (PixelShadeAccessibilityService.openFromAlternateTrigger()) return
+        val launchShade: () -> Unit = {
+            if (PixelShadeRuntime.canPresent(this)) startActivity(Intent(this, PixelShadePanelV2Activity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION))
         }
         if (PixelShadeConfig.suppressStockShade(this)) {
@@ -271,11 +353,20 @@ class PixelShadeTriggerService : Service() {
     override fun onDestroy() {
         triggers.forEach { runCatching { wm.removeView(it) } }
         triggers.clear()
-        if (!PixelShadeRuntime.isEnabled(this)) {
-            StatusBarSuppression.setExpansionDisabled(this, false)
-        }
-        PixelShadeAccessibilityService.requestTriggerRefresh()
+        bypassViews.clear()
+        triggerAttached = false
+        bypassAttached = false
+        if (instance === this) instance = null
+        if (receiverRegistered) runCatching { unregisterReceiver(screenReceiver) }
+        receiverRegistered = false
+        StatusBarSuppression.sync(this)
         super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        rebuildTriggers()
+        StatusBarSuppression.sync(this)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

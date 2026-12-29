@@ -2,6 +2,10 @@ package com.crimson.pixelshade
 
 import android.app.Notification
 import android.app.PendingIntent
+import android.app.RemoteInput
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
 import android.graphics.drawable.Icon
 import android.os.Handler
 import android.os.Looper
@@ -13,7 +17,8 @@ import androidx.compose.runtime.mutableStateListOf
 
 data class ShadeNotificationAction(
     val title: String,
-    val pendingIntent: PendingIntent?
+    val pendingIntent: PendingIntent?,
+    val remoteInputs: List<RemoteInput> = emptyList()
 )
 
 data class ShadeNotification(
@@ -34,26 +39,38 @@ data class ShadeNotification(
 object PixelShadeNotificationStore {
     private const val TAG = "PixelShadeNotification"
     val items = mutableStateListOf<ShadeNotification>()
+    val connected = androidx.compose.runtime.mutableStateOf(false)
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var service: PixelShadeNotificationListener? = null
 
     internal fun attach(listener: PixelShadeNotificationListener) {
         service = listener
+        main.post { if (service === listener) connected.value = true }
     }
 
     internal fun detach(listener: PixelShadeNotificationListener) {
-        if (service === listener) service = null
+        if (service === listener) {
+            service = null
+            main.post {
+                if (service == null) {
+                    items.clear()
+                    connected.value = false
+                }
+            }
+        }
     }
 
-    internal fun replaceAll(newItems: List<ShadeNotification>) {
+    internal fun replaceAll(listener: PixelShadeNotificationListener, newItems: List<ShadeNotification>) {
         main.post {
+            if (service !== listener) return@post
             items.clear()
             items.addAll(newItems.sortedByDescending { it.postTime })
         }
     }
 
-    internal fun upsert(item: ShadeNotification) {
+    internal fun upsert(listener: PixelShadeNotificationListener, item: ShadeNotification) {
         main.post {
+            if (service !== listener) return@post
             val index = items.indexOfFirst { it.key == item.key }
             if (index >= 0) items[index] = item else items.add(item)
             val sorted = items.sortedByDescending { it.postTime }
@@ -62,8 +79,8 @@ object PixelShadeNotificationStore {
         }
     }
 
-    internal fun remove(key: String) {
-        main.post { items.removeAll { it.key == key } }
+    internal fun remove(listener: PixelShadeNotificationListener, key: String) {
+        main.post { if (service === listener) items.removeAll { it.key == key } }
     }
 
     /**
@@ -96,6 +113,7 @@ object PixelShadeNotificationStore {
     fun open(item: ShadeNotification): Boolean = open(item) {}
 
     fun runAction(item: ShadeNotification, action: ShadeNotificationAction): Boolean {
+        if (action.remoteInputs.isNotEmpty()) return false
         val pendingIntent = action.pendingIntent
         if (pendingIntent == null) {
             Log.i(TAG, "action missing package=${item.packageName} key=${item.key} title=${action.title}")
@@ -117,6 +135,7 @@ object PixelShadeNotificationStore {
 
     /** Compatibility path for the legacy panel, which does not retain the parent notification. */
     fun runAction(action: ShadeNotificationAction): Boolean {
+        if (action.remoteInputs.isNotEmpty()) return false
         val pendingIntent = action.pendingIntent
         if (pendingIntent == null) {
             Log.i(TAG, "legacy action missing title=${action.title}")
@@ -135,9 +154,31 @@ object PixelShadeNotificationStore {
         }
     }
 
-    fun dismiss(key: String) {
-        runCatching { service?.cancelNotification(key) }
+    /** Only send an explicit user's reply, and only through the app-supplied PendingIntent. */
+    fun reply(context: Context, item: ShadeNotification, action: ShadeNotificationAction, message: String): Boolean {
+        val text = message.trim()
+        val input = action.remoteInputs.firstOrNull { it.allowFreeFormInput } ?: return false
+        val intent = action.pendingIntent ?: return false
+        if (text.isEmpty() || service == null || items.none { it.key == item.key }) return false
+        return runCatching {
+            val fillIn = Intent()
+            RemoteInput.addResultsToIntent(arrayOf(input), fillIn, Bundle().apply {
+                putCharSequence(input.resultKey, text)
+            })
+            intent.send(context, 0, fillIn)
+            true
+        }.getOrDefault(false)
     }
+
+    fun dismiss(key: String): Boolean {
+        if (items.none { it.key == key && it.clearable && !it.ongoing }) return false
+        val listener = service ?: return false
+        return runCatching { listener.cancelNotification(key); true }.getOrDefault(false)
+    }
+
+    /** A filtered panel must not silently clear notifications that it never displayed. */
+    fun clearVisible(visible: List<ShadeNotification>): Int =
+        visible.filter { it.clearable && !it.ongoing }.distinctBy { it.key }.count { dismiss(it.key) }
 
     fun clearAll() {
         runCatching { service?.cancelAllNotifications() }
@@ -154,12 +195,12 @@ class PixelShadeNotificationListener : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         sbn ?: return
         if (sbn.packageName == packageName) return
-        PixelShadeNotificationStore.upsert(toShadeNotification(sbn))
+        PixelShadeNotificationStore.upsert(this, toShadeNotification(sbn))
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         sbn ?: return
-        PixelShadeNotificationStore.remove(sbn.key)
+        PixelShadeNotificationStore.remove(this, sbn.key)
     }
 
     override fun onListenerDisconnected() {
@@ -176,7 +217,7 @@ class PixelShadeNotificationListener : NotificationListenerService() {
         val active = runCatching { activeNotifications?.toList().orEmpty() }.getOrDefault(emptyList())
             .filter { it.packageName != packageName }
             .map { toShadeNotification(it) }
-        PixelShadeNotificationStore.replaceAll(active)
+        PixelShadeNotificationStore.replaceAll(this, active)
     }
 
     private fun toShadeNotification(sbn: StatusBarNotification): ShadeNotification {
@@ -194,7 +235,7 @@ class PixelShadeNotificationListener : NotificationListenerService() {
         }.getOrDefault(sbn.packageName)
         val actions = notification.actions?.mapNotNull { action ->
             val actionTitle = action.title?.toString()?.trim().orEmpty()
-            if (actionTitle.isBlank()) null else ShadeNotificationAction(actionTitle, action.actionIntent)
+            if (actionTitle.isBlank()) null else ShadeNotificationAction(actionTitle, action.actionIntent, action.remoteInputs?.toList().orEmpty())
         }.orEmpty()
         val isMedia = notification.category == Notification.CATEGORY_TRANSPORT || extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
 

@@ -1,6 +1,9 @@
 package com.crimson.pixelshade
 
+import android.app.KeyguardManager
 import android.content.Context
+import android.content.res.Configuration
+import android.os.PowerManager
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
@@ -23,6 +26,15 @@ object PixelShadeRuntime {
             .putBoolean(PREF_ENABLED, enabled)
             .apply()
     }
+
+    /** The replacement is never a substitute for Android's authenticated lock screen. */
+    fun canPresent(context: Context): Boolean = TriggerAvailabilityPolicy.canPresent(
+        enabled = isEnabled(context),
+        interactive = context.getSystemService(PowerManager::class.java)?.isInteractive == true,
+        locked = context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false,
+        landscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE,
+        hideInLandscape = PixelShadeConfig.hideInLandscape(context)
+    )
 
     internal fun statusBarWasDisabled(context: Context): Boolean =
         context.getSharedPreferences(AdbOverrideReceiver.PREFS_NAME, Context.MODE_PRIVATE)
@@ -51,6 +63,22 @@ object StatusBarSuppression {
 
     private val main = Handler(Looper.getMainLooper())
     private const val PREF_LAST_RESULT = "statusbar_last_result"
+    // A persisted marker is a recovery hint, not proof of the current backend state.
+    @Volatile private var lastApplied: Boolean? = null
+    @Volatile private var appContext: Context? = null
+    private val binderReady = Shizuku.OnBinderReceivedListener {
+        lastApplied = null
+        appContext?.let { sync(it) }
+    }
+    private val binderGone = Shizuku.OnBinderDeadListener {
+        lastApplied = null
+        appContext?.let { sync(it) }
+    }
+
+    init {
+        runCatching { Shizuku.addBinderReceivedListenerSticky(binderReady) }
+        runCatching { Shizuku.addBinderDeadListener(binderGone) }
+    }
 
     /** User-visible diagnostics: never silently assume the privileged command worked. */
     fun lastResult(context: Context): String =
@@ -67,7 +95,9 @@ object StatusBarSuppression {
 
     fun replacementTriggerReady(context: Context): Boolean {
         val app = context.applicationContext
-        return PixelShadeAccessibilityService.isConnected() || Settings.canDrawOverlays(app)
+        return PixelShadeRuntime.canPresent(app) &&
+            (PixelShadeAccessibilityService.hasWorkingTrigger() ||
+                (Settings.canDrawOverlays(app) && PixelShadeTriggerService.hasWorkingBypassTrigger()))
     }
 
     fun canSafelyBlock(context: Context): Boolean {
@@ -82,9 +112,12 @@ object StatusBarSuppression {
 
     fun sync(context: Context) {
         val app = context.applicationContext
+        appContext = app
         val shouldDisable = canSafelyBlock(app)
         when {
-            shouldDisable -> setExpansionDisabled(app, true)
+            shouldDisable -> {
+                if (lastApplied != true) setExpansionDisabled(app, true)
+            }
             StatusBarSuppressionPolicy.shouldRestore(
                 markerSet = PixelShadeRuntime.statusBarWasDisabled(app),
                 shouldDisableNow = false
@@ -118,8 +151,11 @@ object StatusBarSuppression {
                 )
                 return@execute
             }
+            if (onComplete == null && !disabled && canSafelyBlock(app)) return@execute
+            if (disabled == lastApplied && onComplete == null) return@execute
+            if (!disabled && !PixelShadeRuntime.statusBarWasDisabled(app) && onComplete == null) return@execute
             if (!isReady()) {
-                publish(app, "Shizuku+ is not connected or permission was not granted", onComplete, false)
+                publish(app, "Shizuku+ is not connected or permission was not granted; if stock shade remains blocked, reconnect Shizuku and restore it", onComplete, false)
                 return@execute
             }
 
@@ -137,7 +173,12 @@ object StatusBarSuppression {
                 result != null -> result.error.ifBlank { result.output }.ifBlank { "Status-bar command failed" }
                 else -> "Could not run the Shizuku+ status-bar command"
             }
-            if (success) PixelShadeRuntime.setStatusBarDisabledMarker(app, disabled)
+            if (success) {
+                lastApplied = disabled
+                PixelShadeRuntime.setStatusBarDisabledMarker(app, disabled)
+            }
+            // A service/lock/config transition may happen while the shell command is executing.
+            if (success && disabled && !canSafelyBlock(app)) setExpansionDisabled(app, false)
             publish(app, detail, onComplete, success)
         }
     }
